@@ -1,6 +1,6 @@
 # matrix-saver
 
-Matrix-style digital rain for your lock screen, on Linux and macOS. The Allthenticate logo fades in and out of
+Matrix-style digital rain for your lock screen, on Linux, macOS and Windows. The Allthenticate logo fades in and out of
 the rain, and short phrases decode in place every few seconds.
 
 ![Rain with the Allthenticate logo and a hidden phrase](docs/screenshot.jpg)
@@ -43,10 +43,28 @@ git clone https://github.com/Allthenticate/matrix-saver.git
 - `macos/build/harness macos/build/MatrixRain.saver 1280 832 16 out.png` renders 16 seconds off screen and writes
   the last frame, for checking a change without locking.
 
+## Windows
+
+A native `.scr` screen saver. Needs nothing installed: it is compiled with the C# compiler that ships in Windows.
+Developed on Windows 11.
+
+```powershell
+git clone https://github.com/Allthenticate/matrix-saver.git
+powershell -ExecutionPolicy Bypass -File matrix-saver\windows\install.ps1
+```
+
+- Builds `MatrixRain.scr` into `%LOCALAPPDATA%\MatrixRain` and selects it for your account, starting after 10 idle
+  minutes (`-IdleSeconds` changes that) and asking for sign-in on resume. No admin rights needed. Your previous
+  settings are kept there as `previous-screensaver.txt`.
+- Starts a small login program so **Ctrl+Shift+Win+Q** starts the screen saver, which locks the PC with the rain up.
+- Win+L does not show the rain: Windows runs no screen saver on its own lock screen.
+- `MatrixRain.scr /render out.png 16 1920 1080` renders 16 seconds off screen and writes the last frame.
+
 ## Make it yours
 
-- Phrases: `MESSAGES` in `linux/matrix-saver` and `hiddenPhrases` in `macos/Rain.swift`.
-- Logo: `LOGO_POLYGONS` and `logoPolygons` in the same two files are plain polygons in a 341x147 box. Replace them
+- Phrases: `MESSAGES` in `linux/matrix-saver` `hiddenPhrases` in `macos/Rain.swift` and
+  `HiddenPhrases` in `windows/MatrixRain.cs`.
+- Logo: `LOGO_POLYGONS`, `logoPolygons` and `LogoPolygons` in the same files are plain polygons in a 341x147 box. Replace them
   with the outline of your own mark, or pass `--no-logo` on Linux.
 - Rerun the install script for your platform after editing.
 
@@ -64,6 +82,9 @@ rm -r ~/Library/LaunchAgents/com.allthenticate.saver-hotkey.plist ~/.local/bin/s
 ```
 
 Then pick another screen saver in System Settings on macOS.
+
+On Windows, pick another screen saver in Settings, then delete `%LOCALAPPDATA%\\MatrixRain` and the
+`MatrixRainHotkey` value under `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run`.
 
 ## License
 
