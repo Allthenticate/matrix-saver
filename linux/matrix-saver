@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""Matrix rain for X11: `show` renders until input, `daemon` runs it over the i3lock screen."""
+
+import argparse
+import ctypes
+import functools
+import math
+import random
+import re
+import signal
+import subprocess
+import sys
+import time
+
+import cairo
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GdkX11", "3.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, GdkX11, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+
+GLYPHS = "".join(chr(c) for c in range(0xFF66, 0xFF9E)) + "0123456789Z:.=*+-<>|"
+# Outline of app/flutter-app/assets/icons/allthenticate_standalone_green.svg, in its 341x147 viewBox.
+LOGO_SIZE = (341, 147)
+LOGO_POLYGONS = [
+    [(42.8, 74.6), (0, 49.7), (0.2, 99.6), (42.8, 124.5), (80.5, 146.5), (80.6, 96.6), (64.7, 87.4)],
+    [(298.6, 75.1), (276.7, 87.9), (260.8, 97.1), (260.8, 147.1), (298.6, 125), (341.2, 100.1), (341.3, 50.2)],
+    [(221.8, 69.7), (255.9, 49.8), (290.3, 69.8), (332.9, 44.8), (256, -0.1), (179.2, 44.7)],
+    [
+        (213.4, 74.6),
+        (170.8, 49.6),
+        (85.5, -0.2),
+        (8.5, 44.7),
+        (51.1, 69.7),
+        (85.6, 49.6),
+        (251.2, 147.1),
+        (251.2, 96.6),
+    ],
+    [(90.2, 96.7), (90.2, 146.6), (162.5, 104.3), (119.8, 79.3)],
+]
+MESSAGES = [
+    "ALLTHENTICATE",
+    "NO MORE PASSWORDS",
+    "YOUR PHONE IS THE KEY",
+    "FOLLOW THE WHITE RABBIT",
+    "THERE'S A BETTER WAY TO LOGIN",
+]
+LEVELS = 12
+HEAD = LEVELS + 1
+FAR_TOP_LEVEL = 6
+FAR_FRACTION = 0.35
+MUTATIONS_PER_CELL_SECOND = 0.04
+INPUT_GRACE_SECONDS = 0.7
+LOGO_ON_SECONDS = 32
+LOGO_QUIET_LEVEL = 2
+LOGO_REVEAL_SECONDS = 6.0
+LOGO_RAMP_STEP_SECONDS = 0.07
+LOGO_OFF_SECONDS = 30
+DPMS_MODE_ON = 0
+
+
+class _XScreenSaverInfo(ctypes.Structure):
+    _fields_ = [
+        ("window", ctypes.c_ulong),
+        ("state", ctypes.c_int),
+        ("kind", ctypes.c_int),
+        ("til_or_since", ctypes.c_ulong),
+        ("idle", ctypes.c_ulong),
+        ("event_mask", ctypes.c_ulong),
+    ]
+
+
+class XState:
+    """Idle time (MIT-SCREEN-SAVER) and monitor power (DPMS) read straight from the X server."""
+
+    def __init__(self):
+        x11 = ctypes.CDLL("libX11.so.6")
+        self._xss = ctypes.CDLL("libXss.so.1")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        self._xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(_XScreenSaverInfo)
+        self._xss.XScreenSaverQueryInfo.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(_XScreenSaverInfo),
+        ]
+        self._display = x11.XOpenDisplay(None)
+        if not self._display:
+            sys.exit("matrix-saver: cannot open X display")
+        self._root = x11.XDefaultRootWindow(self._display)
+        self._info = self._xss.XScreenSaverAllocInfo()
+        self._xext = ctypes.CDLL("libXext.so.6")
+        self._xext.DPMSInfo.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(ctypes.c_ubyte),
+        ]
+
+    def idle_seconds(self):
+        self._xss.XScreenSaverQueryInfo(self._display, self._root, self._info)
+        return self._info.contents.idle / 1000
+
+    def monitors_on(self):
+        level, enabled = ctypes.c_uint16(), ctypes.c_ubyte()
+        self._xext.DPMSInfo(self._display, ctypes.byref(level), ctypes.byref(enabled))
+        return not enabled.value or level.value == DPMS_MODE_ON
+
+
+class TileSet:
+    """Server-side pixmaps of one glyph at one brightness, so a cell repaint is a pixmap copy."""
+
+    def __init__(self, like, font_px):
+        self._like = like
+        self._cache = {}
+        self.cell_w = round(font_px * 0.66)
+        self.cell_h = round(font_px * 1.05)
+        self._font = Pango.FontDescription("Noto Sans Mono CJK JP, Noto Sans CJK JP, DejaVu Sans Mono Bold")
+        self._font.set_absolute_size(font_px * Pango.SCALE)
+
+    def get(self, char, level, mirrored=True):
+        key = (" ", 0, True) if level == 0 else (char, level, mirrored)
+        tile = self._cache.get(key)
+        if tile is None:
+            tile = self._cache[key] = self._render(*key)
+        return tile
+
+    def _render(self, char, level, mirrored):
+        tile = self._like.create_similar(cairo.CONTENT_COLOR, self.cell_w, self.cell_h)
+        ctx = cairo.Context(tile)
+        ctx.set_source_rgb(0, 0, 0)
+        ctx.paint()
+        if level == 0:
+            return tile
+        layout = PangoCairo.create_layout(ctx)
+        layout.set_font_description(self._font)
+        layout.set_text(char, -1)
+        _, box = layout.get_pixel_extents()
+        if mirrored:
+            ctx.translate(self.cell_w, 0)
+            ctx.scale(-1, 1)
+        x = (self.cell_w - box.width) / 2 - box.x
+        y = (self.cell_h - box.height) / 2 - box.y
+        if level == HEAD:
+            ctx.set_source_rgba(0.2, 1.0, 0.4, 0.22)
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-2, 0), (2, 0), (0, -2), (0, 2)):
+                ctx.move_to(x + dx, y + dy)
+                PangoCairo.show_layout(ctx, layout)
+            ctx.set_source_rgb(0.88, 1.0, 0.92)
+        else:
+            t = level / LEVELS
+            ctx.set_source_rgb(0.55 * t**4, 0.12 + 0.88 * t, 0.22 * t + 0.4 * t**4)
+        ctx.move_to(x, y)
+        PangoCairo.show_layout(ctx, layout)
+        return tile
+
+
+@functools.lru_cache(maxsize=None)
+def fade_steps(length, top):
+    """(distance behind the head, level) at each distance where the trail's level changes."""
+    steps, previous = [], None
+    for distance in range(1, length + 1):
+        level = math.ceil(top * (1 - distance / length))
+        if level != previous:
+            steps.append((distance, level))
+            previous = level
+    return tuple(steps)
+
+
+def inside(polygon, x, y):
+    """Even-odd ray cast."""
+    hit = False
+    for (x0, y0), (x1, y1) in zip(polygon, polygon[1:] + polygon[:1], strict=True):
+        if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
+            hit = not hit
+    return hit
+
+
+def logo_cells(cols, rows, cell_w, cell_h):
+    """(logo cells, the one-cell halo around them) for the logo scaled to the display, a little above centre."""
+    if cols < 40:
+        return set(), set()
+    width, height = cols * cell_w, rows * cell_h
+    scale = min(0.8 * width / LOGO_SIZE[0], 0.45 * height / LOGO_SIZE[1])
+    left = (width - LOGO_SIZE[0] * scale) / 2
+    top = height * 0.45 - LOGO_SIZE[1] * scale / 2
+    logo = set()
+    for row in range(max(0, int(top / cell_h)), min(rows, int((top + LOGO_SIZE[1] * scale) / cell_h) + 1)):
+        y = ((row + 0.5) * cell_h - top) / scale
+        for col in range(max(0, int(left / cell_w)), min(cols, int((left + LOGO_SIZE[0] * scale) / cell_w) + 1)):
+            x = ((col + 0.5) * cell_w - left) / scale
+            if any(inside(polygon, x, y) for polygon in LOGO_POLYGONS):
+                logo.add((col, row))
+    halo = {
+        (col + dx, row + dy)
+        for col, row in logo
+        for dx in (-1, 0, 1)
+        for dy in (-1, 0, 1)
+        if 0 <= col + dx < cols and 0 <= row + dy < rows
+    } - logo
+    return logo, halo
+
+
+class Drop:
+    __slots__ = ("pos", "head", "length", "fades")
+
+    def __init__(self, length, top):
+        self.pos = 0.0
+        self.head = -1
+        self.length = length
+        self.fades = fade_steps(length, top)
+
+
+class Rain:
+    """Simulation for one monitor; paints changed cells into `surface` and records them in `dirty`."""
+
+    def __init__(self, surface, tiles, width, height, messages, logo):
+        self.tiles = tiles
+        self.cols = width // tiles.cell_w + 1
+        self.rows = height // tiles.cell_h + 1
+        self.dirty = []
+        self._ctx = cairo.Context(surface)
+        self._ctx.set_operator(cairo.OPERATOR_SOURCE)
+        self._glyphs = [bytearray(random.choices(range(len(GLYPHS)), k=self.rows)) for _ in range(self.cols)]
+        self._levels = [bytearray(self.rows) for _ in range(self.cols)]
+        self._far = [random.random() < FAR_FRACTION for _ in range(self.cols)]
+        self._speed = [random.uniform(6, 13) if far else random.uniform(14, 34) for far in self._far]
+        self._drops = [[] for _ in range(self.cols)]
+        self._spawn_in = [random.uniform(0, 4) for _ in range(self.cols)]
+        self._messages = messages
+        self._locked = {}
+        self._pending = []
+        self._fading = set()
+        self._message_in = random.uniform(5, 12)
+        self._reveal_in = 0.0
+        self._hold = 0.0
+        self._fade_in = 0.0
+        self._logo, self._quiet = set(), set()
+        if logo:
+            self._logo, self._quiet = logo_cells(self.cols, self.rows, tiles.cell_w, tiles.cell_h)
+        self._logo_pending = []
+        self._rising = set()
+        self._revealed = set()
+        self._dimming = set()
+        self._ramp_in = 0.0
+        self._logo_on = False
+        self._logo_in = 6.0
+
+    def step(self, dt):
+        for col in range(self.cols):
+            self._step_column(col, dt)
+        for _ in range(max(1, int(self.cols * self.rows * MUTATIONS_PER_CELL_SECOND * dt))):
+            col, row = random.randrange(self.cols), random.randrange(self.rows)
+            if self._levels[col][row]:
+                self._glyphs[col][row] = random.randrange(len(GLYPHS))
+                self._put(col, row, self._levels[col][row])
+        if self._messages:
+            self._step_message(dt)
+        if self._logo:
+            self._step_logo(dt)
+        self._step_fading(dt)
+
+    def _step_column(self, col, dt):
+        drops = self._drops[col]
+        top = FAR_TOP_LEVEL if self._far[col] else LEVELS
+        self._spawn_in[col] -= dt
+        if self._spawn_in[col] <= 0:
+            length = random.randint(6, max(8, int(self.rows * 0.55)))
+            drops.append(Drop(length, top))
+            self._spawn_in[col] = length / self._speed[col] * random.uniform(0.6, 1.4) + random.uniform(0.2, 2.5)
+        for drop in drops:
+            drop.pos += self._speed[col] * dt
+            while drop.head < int(drop.pos):
+                drop.head += 1
+                self._advance(col, drop, top)
+        if drops and drops[0].head - drops[0].length >= self.rows:
+            drops.pop(0)
+
+    def _advance(self, col, drop, top):
+        if drop.head < self.rows:
+            self._glyphs[col][drop.head] = random.randrange(len(GLYPHS))
+            self._put(col, drop.head, top if self._far[col] else HEAD)
+        for distance, level in drop.fades:
+            row = drop.head - distance
+            if 0 <= row < self.rows:
+                self._put(col, row, level)
+
+    def _put(self, col, row, level):
+        if self._logo_on:
+            cell = (col, row)
+            if cell in self._revealed:
+                level = HEAD
+            elif cell in self._rising:
+                level = max(level, self._levels[col][row])
+            elif cell in self._quiet:
+                level = min(level, LOGO_QUIET_LEVEL)
+        self._set(col, row, level)
+
+    def _set(self, col, row, level):
+        self._levels[col][row] = level
+        if (col, row) not in self._locked:
+            self._blit(col, row, self.tiles.get(GLYPHS[self._glyphs[col][row]], level))
+
+    def _blit(self, col, row, tile):
+        x, y = col * self.tiles.cell_w, row * self.tiles.cell_h
+        self._ctx.set_source_surface(tile, x, y)
+        self._ctx.rectangle(x, y, self.tiles.cell_w, self.tiles.cell_h)
+        self._ctx.fill()
+        self.dirty.append((x, y))
+
+    def _step_message(self, dt):
+        if self._pending:
+            self._reveal_in -= dt
+            if self._reveal_in <= 0:
+                col, row, char = self._pending.pop()
+                self._locked[(col, row)] = char
+                self._blit(col, row, self.tiles.get(char, HEAD, mirrored=False))
+                self._reveal_in = 0.07
+                self._hold = 4.0
+        elif self._locked:
+            self._hold -= dt
+            if self._hold <= 0:
+                cells = list(self._locked)
+                self._locked.clear()
+                for col, row in cells:
+                    self._put(col, row, LEVELS)
+                self._fading.update(cells)
+                self._message_in = random.uniform(12, 25)
+        else:
+            self._message_in -= dt
+            if self._message_in <= 0:
+                self._start_message()
+
+    def _start_message(self):
+        text = random.choice(self._messages)
+        spacing = 2
+        span = len(text) * spacing
+        if span >= self.cols - 2:
+            self._message_in = 30
+            return
+        first_col = random.randint(1, self.cols - span - 1)
+        row = random.randint(self.rows // 5, self.rows * 4 // 5)
+        self._pending = [(first_col + i * spacing, row, char) for i, char in enumerate(text) if char != " "]
+        random.shuffle(self._pending)
+
+    def _step_logo(self, dt):
+        if self._logo_pending:
+            batch = max(1, round(len(self._logo) * dt / LOGO_REVEAL_SECONDS))
+            for _ in range(min(batch, len(self._logo_pending))):
+                self._rising.add(self._logo_pending.pop())
+        self._ramp_in -= dt
+        if self._ramp_in <= 0:
+            self._ramp_in = LOGO_RAMP_STEP_SECONDS
+            self._ramp()
+        self._logo_in -= dt
+        if self._logo_in > 0:
+            return
+        self._logo_on = not self._logo_on
+        self._logo_in = LOGO_ON_SECONDS if self._logo_on else LOGO_OFF_SECONDS
+        if self._logo_on:
+            self._dimming = {(col, row) for col, row in self._quiet if self._levels[col][row] > LOGO_QUIET_LEVEL}
+            self._logo_pending = random.sample(sorted(self._logo), len(self._logo))
+        else:
+            lit = self._revealed | {cell for cell in self._rising if self._levels[cell[0]][cell[1]]}
+            self._logo_pending = []
+            self._rising, self._revealed, self._dimming = set(), set(), set()
+            for col, row in lit:
+                self._put(col, row, LEVELS)
+            self._fading.update(lit)
+
+    def _ramp(self):
+        for col, row in list(self._rising):
+            level = min(HEAD, self._levels[col][row] + 1)
+            self._set(col, row, level)
+            if level == HEAD:
+                self._rising.discard((col, row))
+                self._revealed.add((col, row))
+        for col, row in list(self._dimming):
+            level = self._levels[col][row]
+            if level <= LOGO_QUIET_LEVEL:
+                self._dimming.discard((col, row))
+            else:
+                self._set(col, row, level - 1)
+
+    def _step_fading(self, dt):
+        self._fade_in -= dt
+        if self._fade_in > 0:
+            return
+        self._fade_in = 0.1
+        for col, row in list(self._fading):
+            level = max(0, self._levels[col][row] - 1)
+            self._put(col, row, level)
+            if level == 0:
+                self._fading.discard((col, row))
+
+
+class Screen:
+    """One override-redirect window covering one monitor."""
+
+    def __init__(self, geometry, font_px, messages, logo, shared, parent):
+        self._logo = logo
+        self._font_px = font_px
+        self._messages = messages
+        self._shared = shared
+        self._surface = None
+        self._rain = None
+        self._size = (geometry.width, geometry.height)
+        self._window = Gtk.Window(type=Gtk.WindowType.POPUP)
+        self._window.move(geometry.x, geometry.y)
+        self._window.set_default_size(*self._size)
+        self._area = Gtk.DrawingArea()
+        self._area.connect("draw", self._on_draw)
+        self._area.connect("realize", self._on_realize)
+        self._window.add(self._area)
+        if parent is not None:
+            self._window.realize()
+            self._window.get_window().reparent(parent, geometry.x, geometry.y)
+        self._window.show_all()
+
+    def _on_realize(self, area):
+        gdk_window = area.get_window()
+        gdk_window.set_cursor(Gdk.Cursor.new_for_display(gdk_window.get_display(), Gdk.CursorType.BLANK_CURSOR))
+        self._surface = gdk_window.create_similar_surface(cairo.CONTENT_COLOR, *self._size)
+        ctx = cairo.Context(self._surface)
+        ctx.set_source_rgb(0, 0, 0)
+        ctx.paint()
+        if "tiles" not in self._shared:
+            self._shared["tiles"] = TileSet(self._surface, self._font_px)
+        self._rain = Rain(self._surface, self._shared["tiles"], *self._size, self._messages, self._logo)
+
+    def _on_draw(self, _area, ctx):
+        ctx.set_source_surface(self._surface, 0, 0)
+        ctx.paint()
+
+    def step(self, dt):
+        if self._rain is None:
+            return
+        self._rain.step(dt)
+        tiles = self._rain.tiles
+        for x, y in self._rain.dirty:
+            self._area.queue_draw_area(x, y, tiles.cell_w, tiles.cell_h)
+        self._rain.dirty.clear()
+
+
+def show(args):
+    display = Gdk.Display.get_default()
+    if display is None:
+        sys.exit("matrix-saver: cannot open X display")
+    x = XState()
+    shared = {}
+    messages = [] if args.no_messages else MESSAGES
+    logo = not (args.no_messages or args.no_logo)
+    # A child of i3lock's window never obscures it, so i3lock's raise-on-obscured handler stays quiet.
+    parent = GdkX11.X11Window.foreign_new_for_display(display, args.parent) if args.parent else None
+    monitors = display.get_n_monitors()
+    screens = [
+        Screen(display.get_monitor(i).get_geometry(), args.font_size, messages, logo, shared, parent)
+        for i in range(monitors)
+    ]
+    started = time.monotonic()
+    last = [started]
+
+    def tick():
+        now = time.monotonic()
+        dt, last[0] = min(now - last[0], 0.1), now
+        elapsed = now - started
+        if args.duration:
+            if elapsed >= args.duration:
+                Gtk.main_quit()
+                return False
+        elif x.idle_seconds() < elapsed - INPUT_GRACE_SECONDS:
+            Gtk.main_quit()
+            return False
+        for screen in screens:
+            screen.step(dt)
+        return True
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, Gtk.main_quit)
+    GLib.timeout_add(1000 // args.fps, tick)
+    Gtk.main()
+
+
+def lock_window():
+    """X id of i3lock's window, or None when the screen is not locked."""
+    tree = subprocess.run(["xwininfo", "-root", "-children"], capture_output=True, text=True).stdout
+    match = re.search(r'^\s*(0x[0-9a-f]+) "i3lock"', tree, re.MULTILINE)
+    return int(match.group(1), 16) if match else None
+
+
+def daemon(args):
+    x = XState()
+    # noblank+noexpose: the server's own saver still fires (xss-lock locks on it) but draws nothing.
+    for settings in (["s", "noblank"], ["s", "noexpose"], ["dpms"] + [str(args.blank_after)] * 3):
+        subprocess.run(["xset", *settings], check=False)
+    base = [sys.executable, __file__, "show", "--font-size", str(args.font_size), "--fps", str(args.fps)]
+    base += [flag for flag, on in (("--no-messages", args.no_messages), ("--no-logo", args.no_logo)) if on]
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    saver, parent, covered, started = None, None, None, 0.0
+    try:
+        while True:
+            time.sleep(0.2)
+            locked = lock_window()
+            if saver is not None and saver.poll() is not None:
+                print(f"rain ended after {time.monotonic() - started:.0f}s", flush=True)
+                saver = None
+            if saver is not None and (locked != parent or not x.monitors_on()):
+                saver.terminate()
+                saver.wait()
+                print(f"rain stopped after {time.monotonic() - started:.0f}s", flush=True)
+                saver = None
+            if locked is None:
+                # X hands the next i3lock the same window id, so the id alone cannot tell two locks apart.
+                covered = None
+            new_lock = locked is not None and locked != covered
+            if saver is None and locked and x.monitors_on() and (new_lock or x.idle_seconds() >= args.after):
+                saver, parent, covered = subprocess.Popen([*base, "--parent", str(locked)]), locked, locked
+                started = time.monotonic()
+                print(f"rain started on lock window {locked:#x}, idle {x.idle_seconds():.0f}s", flush=True)
+    finally:
+        if saver is not None and saver.poll() is None:
+            saver.terminate()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["show", "daemon"])
+    parser.add_argument("--after", type=float, default=10, help="daemon: idle seconds before rain returns to a lock")
+    parser.add_argument("--blank-after", type=int, default=3600, help="daemon: idle seconds before monitors power off")
+    parser.add_argument("--parent", type=int, default=0, help="show: X window id to draw inside")
+    parser.add_argument("--duration", type=float, default=0, help="show: run this many seconds and ignore input")
+    parser.add_argument("--font-size", type=int, default=22, help="glyph size in pixels")
+    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--no-messages", action="store_true", help="no logo or hidden words")
+    parser.add_argument("--no-logo", action="store_true", help="hidden words only, no logo")
+    args = parser.parse_args()
+    {"show": show, "daemon": daemon}[args.mode](args)
+
+
+if __name__ == "__main__":
+    main()
