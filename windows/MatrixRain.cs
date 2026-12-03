@@ -14,6 +14,7 @@ static class Look
         "ALLTHENTICATE", "NO MORE PASSWORDS", "YOUR PHONE IS THE KEY", "FOLLOW THE WHITE RABBIT",
         "THERE'S A BETTER WAY TO LOGIN",
     };
+    public static readonly string MachineName = Environment.MachineName.ToUpperInvariant();
     // Outline of the Allthenticate standalone logo, in its 341x147 viewBox.
     public const double LogoWidth = 341.0, LogoHeight = 147.0;
     public static readonly double[][] LogoPolygons = {
@@ -77,6 +78,61 @@ sealed class TileSet
             letterTiles[letter] = tile;
         }
         return tile;
+    }
+
+    /// Renders `text` as glowing head-coloured letters centred in a black `width` x `height` pixel block.
+    public int[] Banner(string text, int width, int height, float letterPx)
+    {
+        var pixels = new int[width * height];
+        using (var bitmap = new Bitmap(width, height, PixelFormat.Format32bppRgb))
+        {
+            using (var g = Graphics.FromImage(bitmap))
+            using (var path = BannerPath(text, letterPx))
+            {
+                g.Clear(Color.Black);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                RectangleF box = path.GetBounds();
+                g.TranslateTransform((width - box.Width) / 2 - box.X, (height - box.Height) / 2 - box.Y);
+                for (int pass = 4; pass >= 1; pass--)
+                {
+                    using (var glow = new Pen(Color.FromArgb(50, 51, 255, 102), letterPx * 0.06f * pass))
+                    {
+                        glow.LineJoin = LineJoin.Round;
+                        g.DrawPath(glow, path);
+                    }
+                }
+                using (var brush = new SolidBrush(Color.FromArgb(224, 255, 235))) g.FillPath(brush, path);
+            }
+            BitmapData data = bitmap.LockBits(
+                new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            for (int row = 0; row < height; row++)
+            {
+                Marshal.Copy(IntPtr.Add(data.Scan0, row * data.Stride), pixels, row * width, width);
+            }
+            bitmap.UnlockBits(data);
+        }
+        return pixels;
+    }
+
+    /// Outline of `text` with 0.3 em tracking, so it reads as spaced capitals.
+    public GraphicsPath BannerPath(string text, float letterPx)
+    {
+        var path = new GraphicsPath();
+        using (var format = new StringFormat(StringFormat.GenericTypographic))
+        {
+            float x = 0;
+            foreach (char c in text)
+            {
+                using (var letter = new GraphicsPath())
+                {
+                    letter.AddString(c.ToString(), font.FontFamily, (int)FontStyle.Bold, letterPx, new PointF(x, 0), format);
+                    float advance = c == ' ' ? letterPx * 0.35f : letter.GetBounds().Right - x;
+                    path.AddPath(letter, false);
+                    x += Math.Max(advance, letterPx * 0.2f) + letterPx * 0.3f;
+                }
+            }
+        }
+        return path;
     }
 
     static int Channel(double value)
@@ -162,12 +218,14 @@ sealed class Rain
     readonly List<Drop>[] drops;
     readonly Dictionary<int, int[]> fadeCache = new Dictionary<int, int[]>();
     readonly Dictionary<int, char> locked = new Dictionary<int, char>();
+    readonly HashSet<int> nameplate = new HashSet<int>();
+    readonly List<KeyValuePair<int, int[]>> namePending = new List<KeyValuePair<int, int[]>>();
     readonly List<KeyValuePair<int, char>> pending = new List<KeyValuePair<int, char>>();
     readonly HashSet<int> fading = new HashSet<int>();
     readonly HashSet<int> letters = new HashSet<int>(), quiet = new HashSet<int>();
     readonly List<int> logoPending = new List<int>();
     readonly HashSet<int> rising = new HashSet<int>(), revealed = new HashSet<int>(), dimming = new HashSet<int>();
-    double messageIn, revealIn, hold, fadeIn, rampIn;
+    double messageIn, revealIn, nameRevealIn, hold, fadeIn, rampIn;
     double logoIn = 6.0;
     bool logoOn;
 
@@ -196,6 +254,53 @@ sealed class Rain
         }
         messageIn = Between(5, 12);
         FindLogoCells();
+        PlaceNameplate();
+    }
+
+    /// Cuts the machine name, three rows tall and centred below the logo, into cell tiles that decode at start and then stay lit.
+    void PlaceNameplate()
+    {
+        const int bandRows = 3;
+        int nameRow = rows * 4 / 5;
+        if (nameRow + 1 >= rows) return;
+        float letterPx = tiles.CellH * bandRows * 0.7f;
+        float textWidth;
+        using (var path = tiles.BannerPath(Look.MachineName, letterPx)) textWidth = path.GetBounds().Width;
+        if (textWidth > pixelWidth * 0.9f)
+        {
+            letterPx *= pixelWidth * 0.9f / textWidth;
+            textWidth = pixelWidth * 0.9f;
+        }
+        int span = Math.Min(cols, (int)Math.Ceiling(textWidth / tiles.CellW) + 4);
+        int firstCol = (cols - span) / 2, firstRow = nameRow - 1;
+        int width = span * tiles.CellW, height = bandRows * tiles.CellH;
+        int[] banner = tiles.Banner(Look.MachineName, width, height, letterPx);
+        for (int col = 0; col < span; col++)
+        {
+            for (int row = 0; row < bandRows; row++)
+            {
+                var tile = new int[tiles.CellW * tiles.CellH];
+                for (int line = 0; line < tiles.CellH; line++)
+                {
+                    Array.Copy(banner, (row * tiles.CellH + line) * width + col * tiles.CellW, tile, line * tiles.CellW, tiles.CellW);
+                }
+                namePending.Add(new KeyValuePair<int, int[]>(Key(firstCol + col, firstRow + row), tile));
+            }
+        }
+        Shuffle(namePending);
+    }
+
+    void StepNameplate(double dt)
+    {
+        nameRevealIn -= dt;
+        while (namePending.Count > 0 && nameRevealIn <= 0)
+        {
+            KeyValuePair<int, int[]> next = namePending[namePending.Count - 1];
+            namePending.RemoveAt(namePending.Count - 1);
+            nameplate.Add(next.Key);
+            Blit(next.Key / rows, next.Key % rows, next.Value);
+            nameRevealIn += 0.015;
+        }
     }
 
     double Between(double low, double high)
@@ -299,6 +404,7 @@ sealed class Rain
                 Put(col, row, level[col, row]);
             }
         }
+        StepNameplate(dt);
         StepMessage(dt);
         if (letters.Count > 0) StepLogo(dt);
         StepFading(dt);
@@ -356,7 +462,8 @@ sealed class Rain
     void Set(int col, int row, int value)
     {
         level[col, row] = (byte)value;
-        if (!locked.ContainsKey(Key(col, row))) Blit(col, row, tiles.Tile(glyph[col, row], value));
+        int cell = Key(col, row);
+        if (!locked.ContainsKey(cell) && !nameplate.Contains(cell)) Blit(col, row, tiles.Tile(glyph[col, row], value));
     }
 
     void Blit(int col, int row, int[] tile)
@@ -425,7 +532,7 @@ sealed class Rain
             return;
         }
         int firstCol = random.Next(1, cols - span);
-        int row = random.Next(rows / 5, rows * 4 / 5 + 1);
+        int row = random.Next(rows / 5, rows * 4 / 5 - 2);
         for (int index = 0; index < text.Length; index++)
         {
             if (text[index] == ' ') continue;

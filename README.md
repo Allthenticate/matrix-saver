@@ -3,6 +3,9 @@
 Matrix-style digital rain for your lock screen, on Linux, macOS and Windows. The Allthenticate logo fades in and out of
 the rain, and short phrases decode in place every few seconds.
 
+On this branch the Windows saver also keeps the computer's name lit under the logo, so test machines can be found by
+walking past their screens.
+
 ![Rain with the Allthenticate logo and a hidden phrase](docs/screenshot.jpg)
 
 ## Linux
