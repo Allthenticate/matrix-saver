@@ -217,9 +217,10 @@ fn daemon(args: &Args) -> Result<(), String> {
     base.extend([("--no-messages", args.no_messages), ("--no-logo", args.no_logo)].iter().filter(|f| f.1).map(|f| f.0.to_string()));
     let (mut saver, mut parent, mut covered, mut started): (Option<Child>, Option<xlib::Window>, Option<xlib::Window>, Instant) =
         (None, None, None, Instant::now());
+    let mut locked = x.watch_lock();
     while !STOP.load(Ordering::SeqCst) {
         std::thread::sleep(DAEMON_POLL);
-        let locked = x.lock_window();
+        locked = x.follow_lock(locked);
         if let Some(child) = saver.as_mut() {
             if child.try_wait().ok().flatten().is_some() {
                 println!("rain ended after {:.0}s", started.elapsed().as_secs_f64());

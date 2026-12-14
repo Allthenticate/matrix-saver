@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 
@@ -54,6 +55,7 @@ struct Window {
     width: u32,
     height: u32,
     cells: glow::Texture,
+    allocated: Cell<(usize, usize)>,
 }
 
 /// One EGL context drawing every monitor's window from its cell texture and the shared glyph atlas.
@@ -128,7 +130,7 @@ impl Gpu {
                 egl.make_current(display, Some(surface), Some(surface), Some(context)).map_err(|e| e.to_string())?;
                 // Swaps wait for vblank by default, and four windows each waiting would cap the whole loop.
                 egl.swap_interval(display, 0).map_err(|e| e.to_string())?;
-                made.push(Window { surface, width, height, cells: texture(&gl)? });
+                made.push(Window { surface, width, height, cells: texture(&gl)?, allocated: Cell::new((0, 0)) });
             }
             Ok(Gpu { egl, display, context, gl, program, windows: made })
         }
@@ -143,8 +145,12 @@ impl Gpu {
             gl.viewport(0, 0, w.width as i32, w.height as i32);
             gl.uniform_1_f32(gl.get_uniform_location(self.program, "height").as_ref(), w.height as f32);
             gl.bind_texture(glow::TEXTURE_2D, Some(w.cells));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D, 0, glow::RGBA8 as i32, cols as i32, rows as i32, 0,
+            if w.allocated.get() != (cols, rows) {
+                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, cols as i32, rows as i32);
+                w.allocated.set((cols, rows));
+            }
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D, 0, 0, 0, cols as i32, rows as i32,
                 glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(cells.as_flattened())),
             );
             gl.draw_arrays(glow::TRIANGLES, 0, 3);

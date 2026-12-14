@@ -67,10 +67,12 @@ impl X {
         enabled == 0 || level == DPMS_MODE_ON
     }
 
-    /// X id of i3lock's window, or None when the screen is not locked.
-    pub fn lock_window(&self) -> Option<xlib::Window> {
+    /// X id of i3lock's window, or None when the screen is not locked. Asks for root's map and destroy events,
+    /// which `follow_lock` then reads, so this full scan runs once.
+    pub fn watch_lock(&self) -> Option<xlib::Window> {
         let (mut root, mut parent, mut children, mut count) = (0, 0, ptr::null_mut(), 0u32);
         unsafe {
+            (self.xlib.XSelectInput)(self.display, self.root, xlib::SubstructureNotifyMask);
             if (self.xlib.XQueryTree)(self.display, self.root, &mut root, &mut parent, &mut children, &mut count) == 0 {
                 return None;
             }
@@ -78,8 +80,29 @@ impl X {
             if !children.is_null() {
                 (self.xlib.XFree)(children.cast());
             }
-            windows.into_iter().rev().find(|&w| self.name(w).as_deref() == Some("i3lock"))
+            windows.into_iter().rev().find(|&w| self.is_lock(w))
         }
+    }
+
+    /// i3lock's window after the map, unmap and destroy events since the last call, given the one before them.
+    pub fn follow_lock(&self, mut lock: Option<xlib::Window>) -> Option<xlib::Window> {
+        let mut event: xlib::XEvent = unsafe { std::mem::zeroed() };
+        unsafe {
+            while (self.xlib.XPending)(self.display) > 0 {
+                (self.xlib.XNextEvent)(self.display, &mut event);
+                match event.get_type() {
+                    xlib::MapNotify if self.is_lock(event.map.window) => lock = Some(event.map.window),
+                    xlib::UnmapNotify if lock == Some(event.unmap.window) => lock = None,
+                    xlib::DestroyNotify if lock == Some(event.destroy_window.window) => lock = None,
+                    _ => {}
+                }
+            }
+        }
+        lock
+    }
+
+    fn is_lock(&self, window: xlib::Window) -> bool {
+        self.name(window).as_deref() == Some("i3lock")
     }
 
     fn name(&self, window: xlib::Window) -> Option<String> {
