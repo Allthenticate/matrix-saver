@@ -1,0 +1,18 @@
+[package]
+name = "matrix-saver"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Matrix rain over the i3lock screen, drawn on the GPU"
+
+[dependencies]
+fastrand = "2"
+fontdue = "0.9"
+glow = "0.18"
+khronos-egl = { version = "6", features = ["dynamic"] }
+libc = "0.2"
+x11-dl = "2.21"
+
+[profile.release]
+lto = true
+codegen-units = 1

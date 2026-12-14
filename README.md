@@ -7,22 +7,25 @@ the rain, and short phrases decode in place every few seconds.
 
 ## Linux
 
-For an X11 session that locks with `i3lock` started by `xss-lock`. Developed on Ubuntu 24.04 with i3.
+For an X11 session that locks with `i3lock` started by `xss-lock`. Developed on Ubuntu 24.04 and 26.04 with i3. A Rust
+program that draws on the GPU through EGL and OpenGL ES 3, so it needs [Rust](https://rustup.rs) to build and a Mesa
+(or other EGL) driver to run. Four 4K monitors cost about 1% of a CPU core.
 
 ```bash
 git clone https://github.com/Allthenticate/matrix-saver.git
 ./matrix-saver/linux/install.sh
 ```
 
-- Installs `~/.local/bin/matrix-saver` and a `matrix-saver` user service. No root needed; the script tells you which
-  packages are missing.
-- The rain covers every monitor the moment `i3lock` appears. Any key or mouse movement drops it so you can unlock,
-  and it returns after 10 idle seconds.
+- Builds and installs `~/.local/bin/matrix-saver` and a `matrix-saver` user service. No root needed; the script tells
+  you which packages are missing.
+- The rain covers every monitor the moment `i3lock` appears, with the logo on one monitor at a time at a random spot.
+  Any key or mouse movement drops it so you can unlock, and it returns after 10 idle seconds.
 - `i3lock` stays in charge of the lock. The rain is drawn in a child of its window and never grabs the keyboard.
 - The service sets `xset s noblank noexpose` and DPMS to one hour, so monitors stay on for an hour after the last
   input instead of blanking when the lock starts.
 - Rain without locking: `matrix-saver show`. A timed run that ignores input: `matrix-saver show --duration 30`.
-- Options go on the unit's `ExecStart`: `--after`, `--blank-after`, `--font-size`, `--no-logo`, `--no-messages`.
+- Options go on the unit's `ExecStart`: `--after`, `--blank-after` (0 keeps monitors on), `--font-size`, `--fps`,
+  `--no-logo`, `--no-messages`. `matrix-saver --help` lists them.
 - Every start and stop is logged: `journalctl --user -u matrix-saver`.
 
 ## macOS
@@ -62,10 +65,11 @@ powershell -ExecutionPolicy Bypass -File matrix-saver\windows\install.ps1
 
 ## Make it yours
 
-- Phrases: `MESSAGES` in `linux/matrix-saver` `hiddenPhrases` in `macos/Rain.swift` and
+- Phrases: `MESSAGES` in `linux/src/main.rs`, `hiddenPhrases` in `macos/Rain.swift` and
   `HiddenPhrases` in `windows/MatrixRain.cs`.
-- Logo: `LOGO_POLYGONS`, `logoPolygons` and `LogoPolygons` in the same files are plain polygons in a 341x147 box. Replace them
-  with the outline of your own mark, or pass `--no-logo` on Linux.
+- Logo: `LOGO_POLYGONS` in `linux/src/rain.rs`, and `logoPolygons` and `LogoPolygons` in the macOS and Windows files
+  above, are plain polygons in a 341x147 box. Replace them with the outline of your own mark, or pass `--no-logo` on
+  Linux.
 - Rerun the install script for your platform after editing.
 
 ## Uninstall

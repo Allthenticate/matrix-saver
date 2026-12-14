@@ -2,7 +2,7 @@
 Description=Matrix rain over the i3lock screen
 
 [Service]
-ExecStart=/usr/bin/python3 -u %h/.local/bin/matrix-saver daemon
+ExecStart=%h/.local/bin/matrix-saver daemon
 Restart=on-failure
 RestartSec=5
 
